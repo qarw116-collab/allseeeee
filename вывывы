@@ -1,0 +1,477 @@
+.venv\n__pycache__\n*.session\n.env\n*.sqlite3\n.git\n
+# Обязательно: токен Telegram-бота от @BotFather
+BOT_TOKEN=PASTE_BOT_TOKEN_HERE
+
+# Telegram ID администраторов через запятую
+ADMIN_IDS=
+
+# Mini App: укажи HTTPS-адрес после размещения сайта
+# Пример: https://example.com/app/
+MINI_APP_URL=
+
+# Веб-сервер
+WEB_HOST=0.0.0.0
+WEB_PORT=8080
+
+# Необязательно: профиль собственного Telegram-аккаунта.
+# Не нужно для обычного публичного веб-поиска.
+TELEGRAM_API_ID=
+TELEGRAM_API_HASH=
+TELEGRAM_SESSION=allsee_user
+
+.env
+.venv/
+__pycache__/
+*.py[cod]
+*.sqlite3
+*.session
+*.session-journal
+
+FROM python:3.12-slim
+WORKDIR /app
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+COPY . .
+ENV WEB_HOST=0.0.0.0
+ENV WEB_PORT=8080
+EXPOSE 8080
+CMD ["python", "main.py"]
+
+import asyncio
+import logging
+import re
+import hmac
+import hashlib
+import json
+import time
+from pathlib import Path
+from urllib.parse import parse_qsl
+from aiogram import Bot, Dispatcher, F
+from aiogram.filters import CommandStart, Command
+from aiogram.types import Message, CallbackQuery, ReplyKeyboardMarkup, KeyboardButton, WebAppInfo
+from fastapi import FastAPI, Header, HTTPException
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+import uvicorn
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.fsm.context import FSMContext
+from allsee.config import config
+from allsee.db import init_db, log_search, stats
+from allsee.keyboards import main_menu
+from allsee.web_search import search_username
+from allsee.formatting import format_profile, format_result
+from allsee.telegram_lookup import TelegramLookup
+
+logging.basicConfig(level=logging.INFO)
+log = logging.getLogger("allsee")
+
+class SearchState(StatesGroup):
+    waiting_username = State()
+
+def clean_username(value: str) -> str | None:
+    value = (value or "").strip()
+    value = re.sub(r"^https?://(?:www\.)?(?:t\.me|telegram\.me)/", "", value, flags=re.I)
+    value = value.removeprefix("@").split("/")[0].split("?")[0]
+    if not re.fullmatch(r"[A-Za-z0-9_]{5,32}", value):
+        return None
+    return value
+
+async def send_report(message: Message, username: str, profile_lookup):
+    await log_search(message.from_user.id, username)
+    status = await message.answer(
+        f"🔎 <b>allsee PRO: поиск начат</b>\n"
+        f"Цель: <code>@{username}</code>\n"
+        "Ищу публичные страницы, Telegram-ссылки, каталоги ботов, "
+        "упоминания подарков и исторические публикации.\n"
+        "Скрытые данные и приватные чаты не запрашиваются.",
+        parse_mode="HTML"
+    )
+
+    profile_text = None
+    if profile_lookup:
+        try:
+            profile = await profile_lookup.lookup(username)
+            profile_text = format_profile(profile) if profile else None
+        except Exception as exc:
+            log.info("Telegram profile lookup unavailable: %s", type(exc).__name__)
+
+    try:
+        results, errors = await search_username(username)
+    except Exception as exc:
+        log.exception("Search failed")
+        await status.edit_text(
+            "❌ Не удалось выполнить поиск. Проверь интернет и попробуй позже.\n"
+            "Поисковый провайдер временно недоступен. Попробуй позже.",
+            parse_mode="HTML"
+        )
+        return
+
+    count = len(results)
+    summary = (
+        f"✅ <b>Поиск завершён: @{username}</b>\n"
+        f"Найдено публичных страниц: <b>{count}</b>\n"
+        f"Не удалось проверить разделов: <b>{len(errors)}</b>\n\n"
+        "Совпадение Username не доказывает, что найденные страницы принадлежат "
+        "одному человеку. Проверяй каждую ссылку и контекст."
+    )
+    await status.edit_text(summary, parse_mode="HTML")
+
+    if profile_text:
+        await message.answer(profile_text, parse_mode="HTML")
+
+    if not results:
+        await message.answer(
+            "В доступных публичных поисковых индексах совпадений не найдено. "
+            "Это не означает, что таких страниц не существует."
+        )
+    else:
+        for start in range(0, count, 4):
+            blocks = [
+                format_result(i, item)
+                for i, item in enumerate(results[start:start + 4], start=start + 1)
+            ]
+            blocks = [block for block in blocks if block]
+            if blocks:
+                await message.answer(
+                    "\n\n".join(blocks),
+                    parse_mode="HTML",
+                    disable_web_page_preview=True
+                )
+
+    if errors:
+        await message.answer(
+            "⚠️ По некоторым поисковым категориям провайдер не вернул данные: "
+            + ", ".join(errors)
+            + ". Результаты неполные."
+        )
+
+
+api = FastAPI(title="allsee Mini App API")
+BASE_DIR = Path(__file__).resolve().parent
+api.mount("/app", StaticFiles(directory=str(BASE_DIR / "miniapp"), html=True), name="miniapp")
+
+class SearchRequest(BaseModel):
+    username: str
+
+def validate_webapp_init_data(init_data: str, bot_token: str) -> dict:
+    if not init_data:
+        raise HTTPException(status_code=401, detail="Открой приложение через Telegram-бота.")
+    values = dict(parse_qsl(init_data, keep_blank_values=True))
+    received_hash = values.pop("hash", None)
+    if not received_hash:
+        raise HTTPException(status_code=401, detail="Нет подписи Telegram.")
+    data_check_string = "\n".join(f"{k}={v}" for k, v in sorted(values.items()))
+    secret = hmac.new(b"WebAppData", bot_token.encode(), hashlib.sha256).digest()
+    calculated = hmac.new(secret, data_check_string.encode(), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(calculated, received_hash):
+        raise HTTPException(status_code=403, detail="Неверная подпись Telegram.")
+    auth_date = int(values.get("auth_date", "0"))
+    if abs(int(time.time()) - auth_date) > 86400:
+        raise HTTPException(status_code=401, detail="Сессия Telegram устарела. Закрой и открой приложение заново.")
+    try:
+        user = json.loads(values.get("user", "{}"))
+    except json.JSONDecodeError:
+        raise HTTPException(status_code=401, detail="Не удалось проверить пользователя Telegram.")
+    if not user.get("id"):
+        raise HTTPException(status_code=401, detail="Telegram не передал данные пользователя.")
+    return user
+
+@api.get("/health")
+async def health():
+    return {"ok": True, "service": "allsee", "miniapp": True}
+
+@api.post("/api/search")
+async def miniapp_search(payload: SearchRequest, x_telegram_init_data: str = Header(default="")):
+    validate_webapp_init_data(x_telegram_init_data, config.bot_token)
+    username = clean_username(payload.username)
+    if not username:
+        raise HTTPException(status_code=400, detail="Некорректный Username.")
+    try:
+        results, errors = await asyncio.wait_for(search_username(username), timeout=90)
+    except asyncio.TimeoutError:
+        raise HTTPException(status_code=504, detail="Поиск занял слишком много времени. Попробуй ещё раз.")
+    except Exception as exc:
+        log.exception("Mini App search failed")
+        raise HTTPException(status_code=502, detail="Поисковый провайдер временно недоступен.")
+    safe_results = [
+        {"title": r.title, "url": r.url, "snippet": r.snippet, "category": r.category}
+        for r in results
+    ]
+    return {"username": username, "count": len(safe_results), "results": safe_results,
+            "incomplete_categories": errors}
+
+async def main():
+    if not config.bot_token or "PASTE_" in config.bot_token:
+        raise RuntimeError("Укажи BOT_TOKEN в файле .env")
+
+    await init_db()
+    bot = Bot(config.bot_token)
+    dp = Dispatcher()
+
+    profile_lookup = None
+    if config.api_id and config.api_hash:
+        candidate = TelegramLookup(config.api_id, config.api_hash, config.session)
+        try:
+            if await candidate.connect_if_authorized():
+                profile_lookup = candidate
+                log.info("Optional Telegram profile session connected")
+            else:
+                log.info("No authorized Telegram user session; web search remains available")
+        except Exception:
+            log.exception("Could not connect optional Telegram session")
+
+    @dp.message(CommandStart())
+    async def start(message: Message):
+        await message.answer(
+            "👁 <b>allsee PRO</b>\n"
+            "Поиск по публичным источникам интернета.\n\n"
+            "Нажми «Новый поиск» или отправь команду:\n"
+            "<code>/search username</code>\n\n"
+            "Бот не извлекает скрытые номера, приватные переписки "
+            "или закрытые данные.",
+            reply_markup=(
+                ReplyKeyboardMarkup(
+                    keyboard=[[KeyboardButton(text="Открыть allsee", web_app=WebAppInfo(url=config.mini_app_url))]],
+                    resize_keyboard=True
+                ) if config.mini_app_url.startswith("https://") else main_menu()
+            ),
+            parse_mode="HTML"
+        )
+
+    @dp.callback_query(F.data == "help")
+    async def help_cb(call: CallbackQuery):
+        await call.message.answer(
+            "🔎 <b>Разделы поиска</b>\n"
+            "• Точные публичные упоминания Username.\n"
+            "• Публичные ссылки t.me и telegram.me.\n"
+            "• Публичные группы/каналы, если они проиндексированы.\n"
+            "• Открытые каталоги Telegram-ботов.\n"
+            "• Публичные упоминания Telegram Gifts.\n"
+            "• Архивные/исторические публикации, если они доступны поисковику.\n"
+            "• GitHub, Reddit и другие индексируемые страницы.\n\n"
+            "Подарки и старые ники не гарантированно доступны через поисковики. "
+            "Номер телефона показывается только если пользователь сам публично "
+            "опубликовал его; этот бот не ищет и не агрегирует номера.",
+            parse_mode="HTML"
+        )
+        await call.answer()
+
+    @dp.callback_query(F.data == "new_search")
+    async def new_search(call: CallbackQuery, state: FSMContext):
+        await state.set_state(SearchState.waiting_username)
+        await call.message.answer("Пришли @username или ссылку t.me/username")
+        await call.answer()
+
+    @dp.message(Command("search"))
+    async def search_command(message: Message):
+        parts = (message.text or "").split(maxsplit=1)
+        username = clean_username(parts[1] if len(parts) > 1 else "")
+        if not username:
+            await message.answer("Использование: <code>/search username</code>", parse_mode="HTML")
+            return
+        await send_report(message, username, profile_lookup)
+
+    @dp.message(SearchState.waiting_username)
+    async def search_message(message: Message, state: FSMContext):
+        username = clean_username(message.text or "")
+        if not username:
+            await message.answer("Некорректный Username. Используй 5–32 символа: латиница, цифры и _.")
+            return
+        await state.clear()
+        await send_report(message, username, profile_lookup)
+
+    @dp.message(Command("stats"))
+    async def admin_stats(message: Message):
+        if message.from_user.id not in config.admin_ids:
+            return
+        total, users = await stats()
+        await message.answer(f"📊 Поисков: {total}\nПользователей: {users}")
+
+    web_config = uvicorn.Config(api, host=config.web_host, port=config.web_port, log_level="info")
+    web_server = uvicorn.Server(web_config)
+    web_task = asyncio.create_task(web_server.serve())
+    try:
+        await dp.start_polling(bot)
+    finally:
+        web_server.should_exit = True
+        await web_task
+        if profile_lookup:
+            await profile_lookup.close()
+        await bot.session.close()
+
+if __name__ == "__main__":
+    asyncio.run(main())
+
+# ALLSEE — полная сборка
+
+Telegram-бот для поиска публичных упоминаний Telegram Username в открытых веб-источниках. В комплект входят бот, API, Telegram Mini App, логотип, SQLite-статистика, Windows-запуск и Docker-конфигурация.
+
+> Важно: это поиск по публичным поисковым индексам, а не доступ ко всей базе Telegram. Он не раскрывает скрытые телефоны, приватные переписки, закрытые группы или данные в обход настроек приватности. Совпадения по username не доказывают, что страницы принадлежат одному человеку.
+
+## 1. Быстрый запуск на Windows
+
+1. Установи Python 3.11 или новее с сайта https://www.python.org/downloads/windows/ (при установке включи **Add Python to PATH**).
+2. Распакуй архив в обычную папку, например `C:\allsee`.
+3. Дважды нажми `ЗАПУСТИТЬ_ALLSEE.bat`.
+4. При первом запуске откроется `.env`. Вставь токен бота от [@BotFather](https://t.me/BotFather) вместо `PASTE_BOT_TOKEN_HERE`, сохрани файл и закрой Блокнот.
+5. Запусти `ЗАПУСТИТЬ_ALLSEE.bat` ещё раз.
+
+Альтернативно через PowerShell из папки проекта:
+
+```powershell
+py -3 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install --upgrade pip
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+Copy-Item .env.example .env
+notepad .env
+.\.venv\Scripts\python.exe main.py
+```
+
+## 2. Команды бота
+
+- `/start` — главное меню.
+- `/search username` — поиск по username.
+- `/stats` — статистика (только ID из `ADMIN_IDS`).
+- Кнопка **Новый поиск** — пошаговый поиск.
+- Кнопка **Возможности** — описание источников и ограничений.
+
+## 3. Mini App внутри Telegram
+
+Mini App требует публичный HTTPS-домен. Локальный адрес `http://127.0.0.1:8080` Telegram не примет как полноценный адрес Mini App.
+
+1. Размести весь проект на сервере, сохранив папку `miniapp`.
+2. Настрой HTTPS reverse proxy на порт `8080` (или используй платформу, которая выдаёт HTTPS).
+3. В `.env` укажи точный публичный адрес, например:
+
+```env
+MINI_APP_URL=https://your-domain.example/app/
+```
+
+4. Перезапусти приложение и открой `/start` в Telegram. Появится кнопка **Открыть allsee**.
+5. Проверь `https://your-domain.example/health` — сервер должен вернуть JSON с `ok: true`.
+
+Backend проверяет подпись Telegram `initData` перед поиском. Не публикуй `BOT_TOKEN`, `.env` и файлы `.session`.
+
+### Docker
+
+```bash
+docker build -t allsee .
+docker run --env-file .env -p 8080:8080 allsee
+```
+
+Для постоянной работы подключи постоянный диск/volume для `allsee.sqlite3` и не теряй файлы сессии, если используешь дополнительный Telegram-профиль.
+
+## 4. Что ищет система
+
+Выполняются запросы к публичным веб-индексам по:
+- точным совпадениям username и `@username`;
+- публичным ссылкам `t.me` и `telegram.me`;
+- индексируемым публичным группам и каналам;
+- открытым каталогам Telegram-ботов;
+- публичным упоминаниям Telegram Gifts;
+- историческим публикациям и упоминаниям старых username;
+- GitHub, Reddit, Medium и общим веб-страницам.
+
+Поисковый индекс неполон. Категории могут не вернуть результаты из-за ограничений поискового провайдера. Подарки и история username доступны только если о них есть открытые индексируемые публикации.
+
+## 5. Необязательный профиль Telegram
+
+Обычный веб-поиск работает без Telegram API ID/HASH. Если хочешь дополнительно подключить собственный аккаунт для просмотра полей профиля, доступных этому аккаунту:
+
+1. Получи API ID и API HASH на https://my.telegram.org.
+2. Заполни `TELEGRAM_API_ID` и `TELEGRAM_API_HASH` в `.env`.
+3. Выполни `python setup_session.py` и авторизуй собственный аккаунт.
+4. Перезапусти бота.
+
+Файл `.session` — секрет доступа к аккаунту. Никому его не отправляй.
+
+## 6. Диагностика
+
+- **Бот не отвечает:** проверь `BOT_TOKEN`, интернет и что этот токен не запущен одновременно в другом экземпляре polling.
+- **Mini App не открывается:** проверь HTTPS, `MINI_APP_URL`, доступность `/app/` и что reverse proxy направляет запросы на порт `8080`.
+- **Поиск пустой:** это может означать отсутствие результатов в индексах, а не отсутствие публичных следов вообще.
+- **Ошибка зависимостей:** удали `.venv` и снова запусти `ЗАПУСТИТЬ_ALLSEE.bat`.
+
+## Состав проекта
+
+- `main.py` — Telegram-бот и FastAPI backend.
+- `allsee/` — конфигурация, база, форматирование, публичный поиск и необязательный профиль.
+- `miniapp/` — Telegram Mini App и фирменный логотип.
+- `logo.webp` — логотип проекта.
+- `ЗАПУСТИТЬ_ALLSEE.bat` — установка и запуск на Windows.
+- `Dockerfile`, `render.yaml` — заготовки для серверного размещения.
+
+services:
+  - type: web
+    name: allsee
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: BOT_TOKEN
+        sync: false
+      - key: ADMIN_IDS
+        sync: false
+      - key: MINI_APP_URL
+        sync: false
+      - key: WEB_PORT
+        value: 8080
+
+aiogram>=3.13,<4
+python-dotenv>=1.0
+ddgs>=9.0.0
+aiohttp>=3.10
+telethon>=1.37,<2
+aiosqlite>=0.20
+fastapi>=0.115
+uvicorn[standard]>=0.30
+
+import asyncio
+from allsee.config import config
+from allsee.telegram_lookup import TelegramLookup
+
+async def main():
+    if not config.api_id or not config.api_hash:
+        raise SystemExit("Заполни TELEGRAM_API_ID и TELEGRAM_API_HASH в .env")
+    client = TelegramLookup(config.api_id, config.api_hash, config.session)
+    await client.client.start()
+    print("Сессия авторизована. Не передавай файл .session другим людям.")
+    await client.close()
+
+if __name__ == "__main__":
+    asyncio.run(main())
+
+@echo off
+chcp 65001 >nul
+cd /d "%~dp0"
+if not exist ".env" (
+  copy ".env.example" ".env" >nul
+  echo.
+  echo Создан файл .env. Открой его и вставь BOT_TOKEN от BotFather.
+  notepad ".env"
+  echo После сохранения запусти этот файл еще раз.
+  pause
+  exit /b
+)
+if not exist ".venv\Scripts\python.exe" (
+  echo [1/2] Создаю виртуальное окружение...
+  py -3 -m venv .venv
+  if errorlevel 1 (
+    echo Не удалось создать окружение. Установи Python 3.11+ и включи Add Python to PATH.
+    pause
+    exit /b 1
+  )
+)
+echo [2/2] Проверяю зависимости...
+".venv\Scripts\python.exe" -m pip install --disable-pip-version-check -r requirements.txt
+if errorlevel 1 (
+  echo Ошибка установки зависимостей.
+  pause
+  exit /b 1
+)
+echo.
+echo Запускаю allsee...
+".venv\Scripts\python.exe" main.py
+echo.
+echo allsee остановлен. Если выше есть ошибка — скопируй ее сюда.
+pause
